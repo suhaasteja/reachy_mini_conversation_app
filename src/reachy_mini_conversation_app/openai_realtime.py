@@ -23,6 +23,7 @@ from reachy_mini_conversation_app.tools.core_tools import (
     get_tool_specs,
     dispatch_tool_call,
 )
+from reachy_mini_conversation_app.profiles.meditation_guide.meditation_orchestrator import mic_muted, meditation_active
 
 
 logger = logging.getLogger(__name__)
@@ -231,6 +232,10 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
     async def _run_realtime_session(self) -> None:
         """Establish and manage a single realtime session."""
+        transcription_cfg: dict[str, str] = {"model": config.TRANSCRIPTION_MODEL}
+        if config.TRANSCRIPTION_LANGUAGE:
+            transcription_cfg["language"] = config.TRANSCRIPTION_LANGUAGE
+
         async with self.client.realtime.connect(model=config.MODEL_NAME) as conn:
             try:
                 await conn.session.update(
@@ -243,7 +248,7 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
                                     "type": "audio/pcm",
                                     "rate": self.input_sample_rate,
                                 },
-                                "transcription": {"model": "gpt-4o-transcribe", "language": "en"},
+                                "transcription": transcription_cfg,
                                 "turn_detection": {
                                     "type": "server_vad",
                                     "interrupt_response": True,
@@ -345,6 +350,20 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
                     await self.output_queue.put(AdditionalOutputs({"role": "user", "content": event.transcript}))
 
+                if event.type == "conversation.item.input_audio_transcription.failed":
+                    err = getattr(event, "error", None)
+                    code = getattr(err, "code", "unknown")
+                    msg = getattr(err, "message", str(err) if err else "unknown transcription error")
+                    logger.error("Transcription failed [%s]: %s", code, msg)
+                    await self.output_queue.put(
+                        AdditionalOutputs(
+                            {
+                                "role": "assistant",
+                                "content": f"[transcription error] {msg}",
+                            }
+                        )
+                    )
+
                 # Handle assistant transcription
                 if event.type in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
                     logger.debug(f"Assistant transcript: {event.transcript}")
@@ -352,6 +371,11 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
                 # Handle audio delta
                 if event.type in ("response.audio.delta", "response.output_audio.delta"):
+                    # Drop LLM audio output while meditation is active to prevent
+                    # the robot from echoing/speaking over the orchestrator's TTS.
+                    if meditation_active.is_set():
+                        continue
+
                     if self.deps.head_wobbler is not None:
                         self.deps.head_wobbler.feed(event.delta)
                     self.last_activity_time = asyncio.get_event_loop().time()
@@ -441,8 +465,11 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
                     # if this tool call was triggered by an idle signal, don't make the robot speak
                     # for other tool calls, let the robot reply out loud
+                    suppress_speech = isinstance(tool_result, dict) and tool_result.get("suppress_speech", False)
                     if self.is_idle_tool_call:
                         self.is_idle_tool_call = False
+                    elif suppress_speech:
+                        logger.info("Tool '%s' requested speech suppression", tool_name)
                     else:
                         await self.connection.response.create(
                             response={
@@ -481,6 +508,10 @@ class OpenaiRealtimeHandler(AsyncStreamHandler):
 
         """
         if not self.connection:
+            return
+
+        # Drop mic frames while meditation TTS is playing to prevent feedback loop
+        if mic_muted.is_set():
             return
 
         input_sample_rate, audio_frame = frame
